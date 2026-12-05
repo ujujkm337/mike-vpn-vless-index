@@ -1,0 +1,15 @@
+{
+  "schema_version": 2,
+  "generated_at": null,
+  "static_source_count": 0,
+  "dynamic_source_count": 0,
+  "dynamic_search_enabled": false,
+  "dynamic_queries": 0,
+  "dynamic_repositories_scanned": 0,
+  "discovery_errors": 0,
+  "source_errors": 0,
+  "candidate_count_capped": 0,
+  "runner_tcp_checks_this_run": 0,
+  "note": "Empty starter manifest. Review the source list and run the GitHub Actions workflow. Final VLESS tunnel verification belongs on the Android client.",
+  "nodes": []
+}
