@@ -98,6 +98,21 @@ class ScannerTests(unittest.TestCase):
         self.assertFalse(result["enabled"])
         self.assertEqual(result["sources"], [])
 
+    def test_manifest_reserves_space_for_all_source_groups(self):
+        nodes = []
+        for tier, source_kind, prefix, count in (
+            (0, "static", "a", 250),
+            (1, "static", "b", 100),
+            (1, "github-search", "c", 100),
+        ):
+            for index in range(count):
+                nodes.append({"id": f"{prefix}{index}", "tier": tier, "source_kind": source_kind})
+        selected = scanner.select_manifest_nodes(nodes)
+        self.assertEqual(len(selected), 300)
+        self.assertEqual(sum(n["source_kind"] == "static" and n["tier"] == 0 for n in selected), 180)
+        self.assertEqual(sum(n["source_kind"] == "static" and n["tier"] == 1 for n in selected), 60)
+        self.assertEqual(sum(n["source_kind"] == "github-search" for n in selected), 60)
+
 
 if __name__ == "__main__":
     unittest.main()

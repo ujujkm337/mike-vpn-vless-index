@@ -1,21 +1,19 @@
 #!/usr/bin/env python3
 """Mirror Mike VPN's feed-discovery pattern in a bounded GitHub Actions job.
 
-The job discovers candidate feeds, parses/deduplicates VLESS links, and adds a
-small runner-side TCP prefilter. It is not a VLESS relay. Final tunnel checks and
-fallback choice should still be made by the Android client on the user's network.
+The job discovers candidate feeds and parses/deduplicates VLESS links. It is not
+a VLESS relay and does not try to validate tunnel availability from GitHub's
+network. Final checks and fallback choice belong in the Android client on the
+user's network.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import hashlib
-import ipaddress
 import json
 import os
 import re
-import socket
-import time
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
 from pathlib import Path
@@ -41,13 +39,11 @@ MAX_GITHUB_JSON_BYTES = 2 * 1024 * 1024
 MAX_SOURCE_BYTES = 3 * 1024 * 1024
 MAX_URIS_PER_SOURCE = 1_000
 MAX_CANDIDATES = 5_000
-MAX_PROBES_PER_RUN = 50
 MAX_MANIFEST_NODES = 300
+MANIFEST_BUCKET_LIMITS = ((0, "static", 180), (1, "static", 60), (1, "github-search", 60))
 FETCH_CONCURRENCY = 6
-PROBE_CONCURRENCY = 8
 FETCH_TIMEOUT_SECONDS = 20
 API_TIMEOUT_SECONDS = 20
-PROBE_TIMEOUT_SECONDS = 2.5
 USER_AGENT = "MikeVPN-FeedIndexer/1.0 (bounded public-feed discovery; no traffic relay)"
 STATIC_SOURCE_HOSTS = {"raw.githubusercontent.com"}
 FEED_HOSTS = {"raw.githubusercontent.com", "cdn.jsdelivr.net"}
@@ -351,9 +347,6 @@ def extract_uris(text: str, source: str, tier: int = 1, source_kind: str = "stat
                 "source_kind": source_kind,
                 # Public URI includes credential material (UUID and transport settings).
                 "uri": uri,
-                "runner_tcp_ok": None,
-                "runner_latency_ms": None,
-                "runner_checked_at": None,
             })
         except (ValueError, UnicodeError):
             continue
@@ -399,80 +392,27 @@ def _read_source(source: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str
     return url, [], last_error or "feed_unavailable"
 
 
-def _public_addresses(host: str) -> list[str]:
-    try:
-        addresses = [ipaddress.ip_address(host)]
-    except ValueError:
-        try:
-            records = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-            addresses = [ipaddress.ip_address(record[4][0].split("%", 1)[0]) for record in records]
-        except Exception:
-            return []
-    # Reject private, loopback, link-local, reserved, or mixed DNS answers.
-    if not addresses or any(
-        not (address.is_global
-             and not address.is_private
-             and not address.is_loopback
-             and not address.is_link_local
-             and not address.is_multicast
-             and not address.is_reserved
-             and not address.is_unspecified)
-        for address in addresses
-    ):
-        return []
-    return list(dict.fromkeys(str(address) for address in addresses))
-
-
-async def _probe_one(node: dict[str, Any], semaphore: asyncio.Semaphore) -> dict[str, Any]:
-    checked_at = iso_time()
-    async with semaphore:
-        try:
-            addresses = await asyncio.wait_for(
-                asyncio.to_thread(_public_addresses, node["server"]),
-                timeout=PROBE_TIMEOUT_SECONDS,
-            )
-            if not addresses:
-                return {**node, "runner_tcp_ok": False, "runner_latency_ms": None, "runner_checked_at": checked_at}
-            start = time.perf_counter()
-            for address in addresses[:3]:
-                try:
-                    reader, writer = await asyncio.wait_for(
-                        asyncio.open_connection(address, node["port"]),
-                        timeout=PROBE_TIMEOUT_SECONDS,
-                    )
-                    del reader
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
-                    elapsed = round((time.perf_counter() - start) * 1000, 1)
-                    return {**node, "runner_tcp_ok": True, "runner_latency_ms": elapsed, "runner_checked_at": checked_at}
-                except Exception:
-                    continue
-            return {**node, "runner_tcp_ok": False, "runner_latency_ms": None, "runner_checked_at": checked_at}
-        except Exception:
-            return {**node, "runner_tcp_ok": False, "runner_latency_ms": None, "runner_checked_at": checked_at}
-
-
-def _previous_nodes() -> dict[str, dict[str, Any]]:
-    try:
-        data = json.loads(OUTPUT_FILE.read_text(encoding="utf-8"))
-        return {
-            node["id"]: node for node in data.get("nodes", [])
-            if isinstance(node, dict) and node.get("id")
-        }
-    except Exception:
-        return {}
-
-
-def _probe_batch(nodes: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
-    if len(nodes) <= MAX_PROBES_PER_RUN:
-        return nodes
-    # Rotate the small optional runner-side sample each UTC hour.
-    hour = int(now.timestamp() // 3600)
-    start = (hour * MAX_PROBES_PER_RUN) % len(nodes)
-    return (nodes[start:] + nodes[:start])[:MAX_PROBES_PER_RUN]
+def select_manifest_nodes(nodes: list[dict[str, Any]], limit: int = MAX_MANIFEST_NODES) -> list[dict[str, Any]]:
+    """Reserve space for both APK tiers and the dynamically discovered backup feeds."""
+    selected: list[dict[str, Any]] = []
+    selected_ids: set[str] = set()
+    for tier, source_kind, quota in MANIFEST_BUCKET_LIMITS:
+        for node in nodes:
+            if node.get("tier") == tier and node.get("source_kind") == source_kind:
+                if node["id"] not in selected_ids:
+                    selected.append(node)
+                    selected_ids.add(node["id"])
+                    if sum(1 for item in selected if item.get("tier") == tier and item.get("source_kind") == source_kind) >= quota:
+                        break
+    if len(selected) < limit:
+        for node in nodes:
+            if node["id"] in selected_ids:
+                continue
+            selected.append(node)
+            selected_ids.add(node["id"])
+            if len(selected) >= limit:
+                break
+    return selected[:limit]
 
 
 async def build_manifest() -> dict[str, Any]:
@@ -506,25 +446,14 @@ async def build_manifest() -> dict[str, Any]:
         if len(merged) >= MAX_CANDIDATES:
             break
 
-    previous = _previous_nodes()
-    candidates = list(merged.values())
-    for node in candidates:
-        old = previous.get(node["id"], {})
-        node["runner_tcp_ok"] = old.get("runner_tcp_ok")
-        node["runner_latency_ms"] = old.get("runner_latency_ms")
-        node["runner_checked_at"] = old.get("runner_checked_at")
-
-    batch = _probe_batch(candidates, now)
-    probe_sem = asyncio.Semaphore(PROBE_CONCURRENCY)
-    results = await asyncio.gather(*(_probe_one(node, probe_sem) for node in batch))
-    updated = {node["id"]: node for node in results}
-    candidates = [updated.get(node["id"], node) for node in candidates]
-
-    # Do not rank by GitHub runner reachability: the phone's network differs.
-    candidates.sort(key=lambda node: (node.get("tier", 1), node.get("id", "")))
-    candidates = candidates[:MAX_MANIFEST_NODES]
+    candidates = select_manifest_nodes(list(merged.values()))
+    published_tiers = {
+        "tier0_static": sum(1 for node in candidates if node.get("tier") == 0 and node.get("source_kind") == "static"),
+        "tier1_static": sum(1 for node in candidates if node.get("tier") == 1 and node.get("source_kind") == "static"),
+        "tier1_dynamic": sum(1 for node in candidates if node.get("tier") == 1 and node.get("source_kind") == "github-search"),
+    }
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "generated_at": iso_time(now),
         "static_source_count": len(static_sources),
         "dynamic_source_count": len(discovery["sources"]),
@@ -534,8 +463,8 @@ async def build_manifest() -> dict[str, Any]:
         "discovery_errors": discovery["errors"],
         "source_errors": source_errors,
         "candidate_count_capped": len(merged),
-        "runner_tcp_checks_this_run": len(results),
-        "note": "runner_tcp_ok is an optional GitHub Actions egress prefilter only; the Android client must test the full VLESS tunnel on the user's network.",
+        "published_by_group": published_tiers,
+        "note": "Candidate feeds only; the Android client must verify the full VLESS tunnel and real HTTPS traffic on the user's network.",
         "nodes": candidates,
     }
 
@@ -551,7 +480,7 @@ def main() -> int:
         "generated_at", "static_source_count", "dynamic_source_count",
         "dynamic_search_enabled", "dynamic_queries", "dynamic_repositories_scanned",
         "discovery_errors", "source_errors", "candidate_count_capped",
-        "runner_tcp_checks_this_run",
+        "published_by_group",
     )
     print(json.dumps({key: manifest[key] for key in keys}))
     return 0
