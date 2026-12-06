@@ -5,7 +5,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from vless_feed import scanner
+from vless_feed import scanner, verify
 
 
 class ScannerTests(unittest.TestCase):
@@ -107,11 +107,42 @@ class ScannerTests(unittest.TestCase):
         ):
             for index in range(count):
                 nodes.append({"id": f"{prefix}{index}", "tier": tier, "source_kind": source_kind})
-        selected = scanner.select_manifest_nodes(nodes)
+        selected = scanner.select_manifest_nodes(nodes, 300)
         self.assertEqual(len(selected), 300)
         self.assertEqual(sum(n["source_kind"] == "static" and n["tier"] == 0 for n in selected), 180)
         self.assertEqual(sum(n["source_kind"] == "static" and n["tier"] == 1 for n in selected), 60)
         self.assertEqual(sum(n["source_kind"] == "github-search" for n in selected), 60)
+
+    def test_finalize_puts_verified_first_sorted_by_latency(self):
+        nodes = [
+            {"id": "a", "tier": 0, "source_kind": "static"},
+            {"id": "b", "tier": 0, "source_kind": "static"},
+            {"id": "c", "tier": 1, "source_kind": "static"},
+            {"id": "d", "tier": 1, "source_kind": "static"},
+        ]
+        result = scanner.finalize_nodes(nodes, {"c": 120, "b": 900}, {"a", "b", "c"}, "2026-01-01T00:00:00Z")
+        self.assertEqual([n["id"] for n in result], ["c", "b", "a"])
+        self.assertTrue(result[0]["verified"])
+        self.assertEqual(result[0]["latency_ms"], 120)
+        self.assertFalse(result[2]["verified"])
+        self.assertNotIn("d", [n["id"] for n in result])
+
+    def test_verify_config_matches_android_outbound(self):
+        uri = (
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443?security=reality&type=tcp"
+            "&sni=site.example&pbk=KEY&sid=ab12&fp=firefox&flow=xtls-rprx-vision#x"
+        )
+        config = verify.build_config(uri, 21000)
+        outbound = config["outbounds"][0]
+        self.assertEqual(outbound["streamSettings"]["realitySettings"]["publicKey"], "KEY")
+        self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision")
+        self.assertEqual(config["inbounds"][0]["port"], 21000)
+
+    def test_verify_rejects_plain_and_unsupported_links(self):
+        plain = "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:80?security=none&type=tcp"
+        weird = "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443?security=tls&type=kcp"
+        self.assertIsNone(verify.build_config(plain, 21000))
+        self.assertIsNone(verify.build_config(weird, 21000))
 
 
 if __name__ == "__main__":

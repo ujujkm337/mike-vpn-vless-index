@@ -2,7 +2,7 @@ name: Refresh public VLESS index
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
   push:
     paths:
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -32,10 +32,34 @@ jobs:
       - name: Run scanner tests
         run: python -m unittest vless_feed.tests.test_scanner -v
 
-      - name: Discover feeds and build bounded index
+      - name: Install Xray-core (real tunnel verifier)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/xray"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/xray/xray.zip" \
+            https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -qo "$RUNNER_TEMP/xray/xray.zip" -d "$RUNNER_TEMP/xray"
+          chmod +x "$RUNNER_TEMP/xray/xray"
+          "$RUNNER_TEMP/xray/xray" version | head -1
+          echo "XRAY_BIN=$RUNNER_TEMP/xray/xray" >> "$GITHUB_ENV"
+
+      - name: Discover feeds, verify every link through Xray, build index
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERIFY_WORKERS: "48"
+          VERIFY_DEADLINE_SECONDS: "900"
         run: python vless_feed/scanner.py
+
+      - name: Refuse to publish an index without a single working link
+        run: |
+          python - <<'PY'
+          import json
+          data = json.load(open("vless_feed/public/nodes.json", encoding="utf-8"))
+          verified = data.get("verified_count", 0)
+          print("verified links:", verified, "of", len(data["nodes"]))
+          if verified < 5:
+              raise SystemExit("Too few verified links; keeping the previous index")
+          PY
 
       - name: Commit changed manifest
         run: |
@@ -46,5 +70,6 @@ jobs:
             echo "Manifest unchanged; nothing to commit."
           else
             git commit -m "Refresh public VLESS index"
+            git pull --rebase origin main || true
             git push
           fi

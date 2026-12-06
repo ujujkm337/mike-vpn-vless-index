@@ -21,6 +21,11 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+try:  # works both as ``python vless_feed/scanner.py`` and as ``vless_feed.scanner``
+    from vless_feed import verify
+except ImportError:  # pragma: no cover
+    import verify  # type: ignore[no-redef]
+
 ROOT = Path(__file__).resolve().parent
 SOURCES_FILE = ROOT / "sources.txt"
 OUTPUT_FILE = ROOT / "public" / "nodes.json"
@@ -38,8 +43,10 @@ MAX_TREE_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_GITHUB_JSON_BYTES = 2 * 1024 * 1024
 MAX_SOURCE_BYTES = 3 * 1024 * 1024
 MAX_URIS_PER_SOURCE = 1_000
-MAX_CANDIDATES = 5_000
-MAX_MANIFEST_NODES = 300
+MAX_CANDIDATES = 6_000
+MAX_MANIFEST_NODES = 400
+MAX_VERIFIED_NODES = 250
+VERIFY_DEADLINE_SECONDS = float(os.environ.get("VERIFY_DEADLINE_SECONDS", "720"))
 MANIFEST_BUCKET_LIMITS = ((0, "static", 180), (1, "static", 60), (1, "github-search", 60))
 FETCH_CONCURRENCY = 6
 FETCH_TIMEOUT_SECONDS = 20
@@ -415,6 +422,35 @@ def select_manifest_nodes(nodes: list[dict[str, Any]], limit: int = MAX_MANIFEST
     return selected[:limit]
 
 
+def finalize_nodes(
+    nodes: list[dict[str, Any]],
+    verified: dict[str, int],
+    alive: set[str],
+    checked_at: str,
+    limit: int = MAX_MANIFEST_NODES,
+    verified_limit: int = MAX_VERIFIED_NODES,
+) -> list[dict[str, Any]]:
+    """Verified links first (fastest first), then reachable-but-unproven links as a backup tail.
+
+    Unproven links are kept on purpose: some servers only work from inside Russian networks, which
+    GitHub's runners cannot prove. The phone will still test them locally.
+    """
+    by_id = {node["id"]: node for node in nodes}
+    proven = sorted((i for i in verified if i in by_id), key=lambda i: (verified[i], by_id[i]["tier"]))
+    result: list[dict[str, Any]] = []
+    for node_id in proven[:verified_limit]:
+        item = dict(by_id[node_id])
+        item.update({"verified": True, "latency_ms": verified[node_id], "checked_at": checked_at})
+        result.append(item)
+    taken = {node["id"] for node in result}
+    tail_pool = [n for n in nodes if n["id"] in alive and n["id"] not in taken]
+    for item in select_manifest_nodes(tail_pool, max(0, limit - len(result))):
+        tail = dict(item)
+        tail["verified"] = False
+        result.append(tail)
+    return result
+
+
 async def build_manifest() -> dict[str, Any]:
     now = utc_now()
     static_sources = configured_sources()
@@ -446,7 +482,17 @@ async def build_manifest() -> dict[str, Any]:
         if len(merged) >= MAX_CANDIDATES:
             break
 
-    candidates = select_manifest_nodes(list(merged.values()))
+    verify_stats: dict[str, int] = {}
+    xray = verify.find_xray()
+    if xray:
+        verified, alive, verify_stats = await asyncio.to_thread(
+            verify.verify_nodes, list(merged.values()), VERIFY_DEADLINE_SECONDS, xray,
+        )
+        candidates = finalize_nodes(list(merged.values()), verified, alive, iso_time(now))
+    else:
+        candidates = select_manifest_nodes(list(merged.values()))
+        for node in candidates:
+            node["verified"] = False
     published_tiers = {
         "tier0_static": sum(1 for node in candidates if node.get("tier") == 0 and node.get("source_kind") == "static"),
         "tier1_static": sum(1 for node in candidates if node.get("tier") == 1 and node.get("source_kind") == "static"),
@@ -464,7 +510,9 @@ async def build_manifest() -> dict[str, Any]:
         "source_errors": source_errors,
         "candidate_count_capped": len(merged),
         "published_by_group": published_tiers,
-        "note": "Candidate feeds only; the Android client must verify the full VLESS tunnel and real HTTPS traffic on the user's network.",
+        "verification": verify_stats,
+        "verified_count": sum(1 for node in candidates if node.get("verified")),
+        "note": "Nodes with verified=true carried real HTTPS traffic through Xray-core from GitHub's network at checked_at; the rest only answered TCP. The Android client still re-verifies everything on the user's network.",
         "nodes": candidates,
     }
 
@@ -480,7 +528,7 @@ def main() -> int:
         "generated_at", "static_source_count", "dynamic_source_count",
         "dynamic_search_enabled", "dynamic_queries", "dynamic_repositories_scanned",
         "discovery_errors", "source_errors", "candidate_count_capped",
-        "published_by_group",
+        "published_by_group", "verified_count", "verification",
     )
     print(json.dumps({key: manifest[key] for key in keys}))
     return 0
