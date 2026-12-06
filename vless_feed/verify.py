@@ -3,10 +3,14 @@
 
 Every candidate goes through two stages:
 
-1. A very fast TCP connect filter (hundreds in parallel) that throws away dead hosts.
-2. A *real* check: a private Xray-core process is started with exactly the same VLESS outbound the
-   Android app builds, and two different HTTPS endpoints are fetched through it over a local SOCKS
-   inbound. Only links that carried both requests are marked ``verified``.
+1. A fast TCP connect filter (hundreds in parallel) that throws away dead hosts.
+2. A *real* check: a private Xray-core process is started with the exact same VLESS outbound the
+   Android app builds, and diverse HTTPS connectivity-check endpoints are fetched through it over
+   a local SOCKS inbound. Links that carry at least ``REQUIRED_SUCCESSES`` distinct HTTPS endpoints
+   are marked ``verified``.
+
+Priority is given to Russia-whitelist / RU-SNI / Tier 0 candidates so slower multi-hop relays are
+always tested before the job deadline.
 
 Nothing here logs URIs, UUIDs or addresses; only counters are printed.
 """
@@ -14,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -26,16 +31,23 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 TCP_WORKERS = 300
-TCP_TIMEOUT = 3.0
-XRAY_WORKERS = int(os.environ.get("VERIFY_WORKERS", "40"))
+TCP_TIMEOUT = 4.0
+XRAY_WORKERS = int(os.environ.get("VERIFY_WORKERS", "52"))
 BASE_PORT = 21000
-START_TIMEOUT = 4.0
-CURL_TIMEOUT = 9
+START_TIMEOUT = 4.5
+CONNECT_TIMEOUT = 8
+CURL_TIMEOUT = 12
+REQUIRED_SUCCESSES = 2
 SUPPORTED_NETWORKS = {"tcp", "raw", "ws", "grpc", "xhttp"}
 SUPPORTED_SECURITY = {"tls", "reality"}
+HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
+
+# Diverse independent providers whose HTTPS endpoints return valid TLS certs and tiny 200/204 bodies.
 PROBE_URLS = (
     ("https://www.gstatic.com/generate_204", {204}),
     ("https://cp.cloudflare.com/generate_204", {204}),
+    ("https://captive.apple.com/hotspot-detect.html", {200}),
+    ("https://detectportal.firefox.com/success.txt", {200}),
 )
 
 
@@ -44,21 +56,43 @@ def _first(query: dict[str, list[str]], key: str, default: str = "") -> str:
     return values[0] if values else default
 
 
+def _clean_host_header(raw: str) -> str | None:
+    value = raw.strip()
+    if not value:
+        return None
+    # Strip obvious Telegram-channel spam injected into some public feeds' host= query parameter.
+    if not HOST_HEADER_RE.match(value) or "---" in value:
+        return None
+    return value
+
+
+def _parse_xhttp_extra(raw: str) -> dict[str, Any] | None:
+    value = raw.strip()
+    if not value or value == "null":
+        return None
+    try:
+        parsed = json.loads(value)
+    except (ValueError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) and parsed else None
+
+
 def build_config(uri: str, socks_port: int) -> dict[str, Any] | None:
     """Return an Xray config equivalent to the Android app's probe config, or None if unsupported."""
     try:
-        parts = urlsplit(uri)
+        core_uri = uri.split("#", 1)[0].strip()
+        parts = urlsplit(core_uri)
         host, port, uid = parts.hostname, parts.port, unquote(parts.username or "")
         if not host or not port or not uid:
             return None
         query = {k.lower(): v for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
-        encryption = _first(query, "encryption", "none")
+        encryption = _first(query, "encryption", "none").strip()
         if encryption not in ("", "none"):
             return None
-        network = _first(query, "type", "tcp").lower() or "tcp"
+        network = _first(query, "type", "tcp").lower().strip() or "tcp"
         if network == "raw":
             network = "tcp"
-        security = _first(query, "security", "none").lower() or "none"
+        security = _first(query, "security", "none").lower().strip() or "none"
         if network not in SUPPORTED_NETWORKS or security not in SUPPORTED_SECURITY:
             return None
         sni = _first(query, "sni").strip() or None
@@ -73,12 +107,13 @@ def build_config(uri: str, socks_port: int) -> dict[str, Any] | None:
             pbk = _first(query, "pbk").strip()
             if not sni or not pbk:
                 return None
-            reality = {
+            spider_x = _first(query, "spx").strip() or "/"
+            reality: dict[str, Any] = {
                 "show": False,
                 "serverName": sni,
                 "fingerprint": fp or "chrome",
                 "publicKey": pbk,
-                "spiderX": "/",
+                "spiderX": spider_x,
             }
             sid = _first(query, "sid").strip()
             if sid:
@@ -96,8 +131,8 @@ def build_config(uri: str, socks_port: int) -> dict[str, Any] | None:
             stream["tlsSettings"] = tls
 
         path = _first(query, "path") or None
-        host_header = _first(query, "host") or None
-        mode = _first(query, "mode") or None
+        host_header = _clean_host_header(_first(query, "host"))
+        mode = _first(query, "mode").strip() or None
         if network == "ws":
             ws: dict[str, Any] = {}
             if path:
@@ -107,9 +142,12 @@ def build_config(uri: str, socks_port: int) -> dict[str, Any] | None:
             stream["wsSettings"] = ws
         elif network == "grpc":
             grpc: dict[str, Any] = {"multiMode": (mode or "").lower() == "multi"}
-            service = _first(query, "servicename") or None
+            service = _first(query, "servicename").strip() or None
             if service:
                 grpc["serviceName"] = service
+            authority = _clean_host_header(_first(query, "authority"))
+            if authority:
+                grpc["authority"] = authority
             stream["grpcSettings"] = grpc
         elif network == "xhttp":
             xhttp: dict[str, Any] = {}
@@ -119,6 +157,9 @@ def build_config(uri: str, socks_port: int) -> dict[str, Any] | None:
                 xhttp["path"] = path
             if mode:
                 xhttp["mode"] = mode
+            extra = _parse_xhttp_extra(_first(query, "extra"))
+            if extra is not None:
+                xhttp["extra"] = extra
             stream["xhttpSettings"] = xhttp
 
         return {
@@ -174,7 +215,7 @@ def _curl(port: int, url: str, accepted: set[int]) -> float | None:
             [
                 "curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}",
                 "--socks5-hostname", f"127.0.0.1:{port}",
-                "--connect-timeout", "6", "-m", str(CURL_TIMEOUT), url,
+                "--connect-timeout", str(CONNECT_TIMEOUT), "-m", str(CURL_TIMEOUT), url,
             ],
             capture_output=True, text=True, timeout=CURL_TIMEOUT + 3,
         )
@@ -187,7 +228,7 @@ def _curl(port: int, url: str, accepted: set[int]) -> float | None:
 
 
 def check_node(xray: str, node: dict[str, Any], port: int, workdir: Path) -> int | None:
-    """Return the latency in ms if the link really carries HTTPS traffic."""
+    """Return the latency in ms if at least REQUIRED_SUCCESSES HTTPS endpoints succeed."""
     config = build_config(node["uri"], port)
     if config is None:
         return None
@@ -201,12 +242,19 @@ def check_node(xray: str, node: dict[str, Any], port: int, workdir: Path) -> int
         if not _wait_port(port, process, START_TIMEOUT):
             return None
         timings: list[float] = []
+        failures = 0
+        max_failures = len(PROBE_URLS) - REQUIRED_SUCCESSES
         for url, accepted in PROBE_URLS:
             elapsed = _curl(port, url, accepted)
-            if elapsed is None:
-                return None
-            timings.append(elapsed)
-        return int(max(timings) * 1000)
+            if elapsed is not None:
+                timings.append(elapsed)
+                if len(timings) >= REQUIRED_SUCCESSES:
+                    return int(min(timings) * 1000)
+            else:
+                failures += 1
+                if failures > max_failures:
+                    return None
+        return None
     finally:
         process.kill()
         try:
@@ -223,9 +271,19 @@ def find_xray() -> str | None:
     return shutil.which("xray")
 
 
+def _queue_priority(node: dict[str, Any]) -> tuple[int, int, int, int]:
+    """Verify Russia whitelist / RU-SNI / Tier 0 non-Cloudflare nodes first before any deadline."""
+    return (
+        0 if (node.get("whitelist") or node.get("ru_sni")) else 1,
+        int(node.get("tier", 1)),
+        1 if node.get("cf_sni") else 0,
+        0 if node.get("security") == "reality" else 1,
+    )
+
+
 def verify_nodes(
     nodes: list[dict[str, Any]],
-    deadline_seconds: float = 600.0,
+    deadline_seconds: float = 900.0,
     xray: str | None = None,
 ) -> tuple[dict[str, int], set[str], dict[str, int]]:
     """Return ({node id: latency ms} for verified nodes, ids that answered TCP, stats)."""
@@ -241,21 +299,23 @@ def verify_nodes(
     with ThreadPoolExecutor(max_workers=TCP_WORKERS) as pool:
         alive_flags = list(pool.map(tcp_alive, supported))
     alive = [n for n, ok in zip(supported, alive_flags) if ok]
+    alive.sort(key=_queue_priority)
     stats["tcp_alive"] = len(alive)
 
     verified: dict[str, int] = {}
     lock = threading.Lock()
-    queue = list(alive)
-    queue_lock = threading.Lock()
+    next_index = 0
     workdir = Path(tempfile.mkdtemp(prefix="vless-verify-"))
 
     def worker(slot: int) -> None:
+        nonlocal next_index
         port = BASE_PORT + slot
         while time.monotonic() < deadline:
-            with queue_lock:
-                if not queue:
+            with lock:
+                if next_index >= len(alive):
                     return
-                node = queue.pop(0)
+                node = alive[next_index]
+                next_index += 1
             latency = check_node(xray, node, port, workdir)
             with lock:
                 stats["tested"] += 1

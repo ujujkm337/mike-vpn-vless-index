@@ -8,6 +8,7 @@ on:
     paths:
       - "vless_feed/**"
       - ".github/workflows/refresh.yml"
+      - "!vless_feed/public/nodes.json"
 
 permissions:
   contents: write
@@ -43,21 +44,23 @@ jobs:
           "$RUNNER_TEMP/xray/xray" version | head -1
           echo "XRAY_BIN=$RUNNER_TEMP/xray/xray" >> "$GITHUB_ENV"
 
-      - name: Discover feeds, verify every link through Xray, build index
+      - name: Discover feeds, verify candidates through Xray, build diversified index
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERIFY_WORKERS: "48"
-          VERIFY_DEADLINE_SECONDS: "900"
+          VERIFY_WORKERS: "56"
+          VERIFY_DEADLINE_SECONDS: "1100"
         run: python vless_feed/scanner.py
 
-      - name: Refuse to publish an index without a single working link
+      - name: Refuse to publish an index without enough working links
         run: |
           python - <<'PY'
           import json
           data = json.load(open("vless_feed/public/nodes.json", encoding="utf-8"))
           verified = data.get("verified_count", 0)
+          cats = data.get("published_by_category", {})
           print("verified links:", verified, "of", len(data["nodes"]))
-          if verified < 5:
+          print("categories:", json.dumps(cats, ensure_ascii=False))
+          if verified < 10:
               raise SystemExit("Too few verified links; keeping the previous index")
           PY
 
@@ -73,3 +76,7 @@ jobs:
             git pull --rebase origin main || true
             git push
           fi
+
+      - name: Refresh jsDelivr CDN mirror (best effort)
+        run: |
+          curl -fsS -m 10 "https://purge.jsdelivr.net/gh/ujujkm337/mike-vpn-vless-index@main/vless_feed/public/nodes.json" > /dev/null || true

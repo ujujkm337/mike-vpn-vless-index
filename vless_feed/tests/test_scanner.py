@@ -9,18 +9,28 @@ from vless_feed import scanner, verify
 
 
 class ScannerTests(unittest.TestCase):
-    def test_extracts_and_deduplicates_by_uuid_host_port(self):
-        uri1 = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=ws&security=tls#node-one"
-        uri2 = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp&security=none#node-two"
+    def test_extracts_and_deduplicates_by_uuid_host_port_keeping_better_variant(self):
+        uri_plain = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp&security=none#node-plain"
+        uri_tls = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=ws&security=tls&sni=yandex.ru#node-tls"
         nodes = scanner.extract_uris(
-            f"{uri1}\n{uri2}",
+            f"{uri_plain}\n{uri_tls}",
             "https://raw.githubusercontent.com/example/repo/main/list.txt",
             tier=0,
         )
         self.assertEqual(len(nodes), 1)
         self.assertEqual(nodes[0]["server"], "example.com")
         self.assertEqual(nodes[0]["port"], 443)
+        self.assertEqual(nodes[0]["security"], "tls")
+        self.assertTrue(nodes[0]["ru_sni"])
+        self.assertTrue(nodes[0]["whitelist"])
         self.assertEqual(nodes[0]["tier"], 0)
+
+    def test_extracts_uri_with_unencoded_pipe_in_fragment(self):
+        uri = "vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443?type=tcp&security=reality&sni=vk.com&pbk=KEY#RU|Fast [1]"
+        nodes = scanner.extract_uris(uri, "https://raw.githubusercontent.com/a/b/main/WHITE-SNI-RU-all.txt", tier=0)
+        self.assertEqual(len(nodes), 1)
+        self.assertTrue(nodes[0]["ru_sni"])
+        self.assertTrue(nodes[0]["whitelist"])
 
     def test_decodes_base64_wrapped_vless_feed(self):
         uri = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=tcp#test"
@@ -127,16 +137,62 @@ class ScannerTests(unittest.TestCase):
         self.assertFalse(result[2]["verified"])
         self.assertNotIn("d", [n["id"] for n in result])
 
-    def test_verify_config_matches_android_outbound(self):
+    def test_finalize_preserves_slow_ru_whitelist_relays_and_caps_cloudflare(self):
+        nodes = []
+        verified = {}
+        alive = set()
+        for i in range(100):
+            nid = f"cf{i}"
+            nodes.append({"id": nid, "tier": 0, "source_kind": "static", "cf_sni": True, "whitelist": False, "ru_sni": False, "security": "tls"})
+            verified[nid] = 50 + i
+            alive.add(nid)
+        for i in range(15):
+            nid = f"wl{i}"
+            nodes.append({"id": nid, "tier": 0, "source_kind": "static", "cf_sni": False, "whitelist": True, "ru_sni": True, "security": "reality"})
+            verified[nid] = 2500 + i * 100
+            alive.add(nid)
+        result = scanner.finalize_nodes(nodes, verified, alive, "2026-01-01T00:00:00Z", limit=40, verified_limit=30, cf_limit=10)
+        ver_ids = [n["id"] for n in result if n["verified"]]
+        self.assertEqual(sum(1 for i in ver_ids if i.startswith("wl")), 15)
+        self.assertLessEqual(sum(1 for i in ver_ids if i.startswith("cf")), 10)
+
+    def test_finalize_spreads_unverified_tail_across_sources(self):
+        nodes = [
+            {"id": f"s1-{i}", "tier": 0, "source": "https://raw.githubusercontent.com/a/r/main/BLACK.txt", "whitelist": False, "ru_sni": False}
+            for i in range(20)
+        ] + [
+            {"id": f"s2-{i}", "tier": 0, "source": "https://raw.githubusercontent.com/b/r/main/whitelist.txt", "whitelist": True, "ru_sni": True}
+            for i in range(5)
+        ] + [
+            {"id": f"s3-{i}", "tier": 0, "source": "https://raw.githubusercontent.com/c/r/main/ru_configs.txt", "whitelist": True, "ru_sni": False}
+            for i in range(5)
+        ]
+        alive = {n["id"] for n in nodes}
+        result = scanner.finalize_nodes(nodes, {}, alive, "2026-01-01T00:00:00Z", limit=9, verified_limit=0)
+        sources_seen = {n["source"] for n in result}
+        self.assertEqual(len(sources_seen), 3)
+
+    def test_verify_config_matches_android_outbound_including_spx_and_extra(self):
         uri = (
             "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443?security=reality&type=tcp"
-            "&sni=site.example&pbk=KEY&sid=ab12&fp=firefox&flow=xtls-rprx-vision#x"
+            "&sni=site.example&pbk=KEY&sid=ab12&fp=firefox&flow=xtls-rprx-vision&spx=%2Fcustom#x|y"
         )
         config = verify.build_config(uri, 21000)
         outbound = config["outbounds"][0]
-        self.assertEqual(outbound["streamSettings"]["realitySettings"]["publicKey"], "KEY")
+        reality = outbound["streamSettings"]["realitySettings"]
+        self.assertEqual(reality["publicKey"], "KEY")
+        self.assertEqual(reality["spiderX"], "/custom")
         self.assertEqual(outbound["settings"]["vnext"][0]["users"][0]["flow"], "xtls-rprx-vision")
         self.assertEqual(config["inbounds"][0]["port"], 21000)
+
+        xhttp_uri = (
+            "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443?security=tls&type=xhttp"
+            "&sni=cdn.example&host=TELEGRAM---SPAM&path=%2Fxp&extra=%7B%22scMaxEachPostBytes%22%3A1000000%7D"
+        )
+        xhttp_cfg = verify.build_config(xhttp_uri, 21001)
+        xhttp_settings = xhttp_cfg["outbounds"][0]["streamSettings"]["xhttpSettings"]
+        self.assertNotIn("host", xhttp_settings)
+        self.assertEqual(xhttp_settings["extra"]["scMaxEachPostBytes"], 1000000)
 
     def test_verify_rejects_plain_and_unsupported_links(self):
         plain = "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:80?security=none&type=tcp"

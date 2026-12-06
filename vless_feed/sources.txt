@@ -1,30 +1,28 @@
-# Extracted from the old APK; not checked for current availability or reuse terms.
+# Public VLESS subscription sources indexed by GitHub Actions (verified through Xray-core).
 # Treat the resulting public manifest as public, including the VLESS UUIDs inside each URI.
-# Internal source tiers in the decompiled app are 0 (first 18) and 1 (remaining 20).
-# The starter scanner uses this order but does not preserve the tiers as a node priority.
-# Review/remove any feed you do not want to access or republish before enabling Actions.
+# Internal source tiers: 0 = Russia-focused / whitelist-oriented feeds, 1 = broad community feeds.
+# Dead (404), empty announcement stubs, and plain security=none-only lists are removed.
 
-# Tier 0 (18)
+# Tier 0 — Russia whitelist / RU-SNI / RU-oriented feeds
+https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt
+https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt
 https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt
-https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt
-https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt
+https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-all.txt
+https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni-local/vless.txt
+https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/vless.txt
 https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt
 https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt
-https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/vless.txt
-https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni-local/vless.txt
-https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/archive/subscriptions/sni_filtered.txt
-https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt
 https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt
-https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta6.txt
-https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta6BL.txt
-https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta7.txt
-https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta8.txt
-https://raw.githubusercontent.com/slxkware/Vless-list/main/Black%20Vless.txt
+https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt
 https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt
-https://raw.githubusercontent.com/RKPchannel/RKP_bypass_configs/main/blacklist.txt
-https://raw.githubusercontent.com/RKPchannel/RKP_bypass_configs/main/whitelist.txt
+https://raw.githubusercontent.com/slxkware/Vless-list/main/Black%20Vless.txt
+https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS_mobile.txt
+https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/BLACK_VLESS_RUS.txt
+https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/clean/vless.txt
+https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta6.txt
+https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta8.txt
 
-# Tier 1 (20)
+# Tier 1 — Broad public community feeds
 https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt
 https://raw.githubusercontent.com/V2RayRoot/V2RayConfig/main/Config/vless.txt
 https://raw.githubusercontent.com/Danialsamadi/v2go/main/Splitted-By-Protocol/vless.txt
@@ -41,7 +39,5 @@ https://raw.githubusercontent.com/Kwinshadow/TelegramV2rayCollector/main/sublink
 https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector_Py/main/sub/Mix/mix.txt
 https://raw.githubusercontent.com/LalatinaHub/Mineral/master/result/nodes
 https://raw.githubusercontent.com/barry-far/V2ray-Config/main/Splitted-By-Protocol/vless.txt
-https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/Splitted-By-Protocol/vless.txt
 https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Protocols/vless.txt
 https://raw.githubusercontent.com/10ium/ScrapeAndCategorize/main/output_configs/Vless.txt
-https://raw.githubusercontent.com/ebrasha/free-v2ray-public-list/main/vless_configs.txt

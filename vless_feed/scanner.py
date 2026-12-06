@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Mirror Mike VPN's feed-discovery pattern in a bounded GitHub Actions job.
+"""Discover public VLESS feeds, verify candidates via real Xray-core, and publish a diversified index.
 
-The job discovers candidate feeds and parses/deduplicates VLESS links. It is not
-a VLESS relay and does not try to validate tunnel availability from GitHub's
-network. Final checks and fallback choice belong in the Android client on the
-user's network.
+GitHub Actions runners sit outside Russia (Azure US), so sorting verified links purely by runner
+latency pushes Cloudflare/US endpoints to the top and drops slower double-hop Russian whitelist
+relays. ``finalize_nodes`` therefore reserves explicit quotas across RU-SNI / whitelist relays,
+non-Cloudflare Reality/TLS servers, Tier 1 community servers, a capped Cloudflare share, and a
+source-diversified tail of TCP-alive unverified links (including RU-only relays that geo-block US
+runners). Final verification always runs locally on the user's phone and network.
 """
 from __future__ import annotations
 
@@ -14,9 +16,9 @@ import hashlib
 import json
 import os
 import re
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
-from pathlib import PurePosixPath
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -30,8 +32,7 @@ ROOT = Path(__file__).resolve().parent
 SOURCES_FILE = ROOT / "sources.txt"
 OUTPUT_FILE = ROOT / "public" / "nodes.json"
 
-# Discovery flow and hard caps, adapted from the old APK's N1/M + N1/y logic.
-GITHUB_SEARCH_QUERIES = ("vless russia", "vless reality subscription", "белые списки vless")
+GITHUB_SEARCH_QUERIES = ("vless russia", "vless reality whitelist", "белые списки vless")
 GITHUB_RESULTS_PER_QUERY = 20
 MAX_DYNAMIC_REPOSITORIES = 8
 MAX_DYNAMIC_FEEDS_PER_REPOSITORY = 3
@@ -43,15 +44,16 @@ MAX_TREE_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_GITHUB_JSON_BYTES = 2 * 1024 * 1024
 MAX_SOURCE_BYTES = 3 * 1024 * 1024
 MAX_URIS_PER_SOURCE = 1_000
-MAX_CANDIDATES = 6_000
-MAX_MANIFEST_NODES = 400
-MAX_VERIFIED_NODES = 250
-VERIFY_DEADLINE_SECONDS = float(os.environ.get("VERIFY_DEADLINE_SECONDS", "720"))
+MAX_CANDIDATES = 6_500
+MAX_MANIFEST_NODES = 650
+MAX_VERIFIED_NODES = 450
+MAX_VERIFIED_CF_NODES = 45
+VERIFY_DEADLINE_SECONDS = float(os.environ.get("VERIFY_DEADLINE_SECONDS", "1100"))
 MANIFEST_BUCKET_LIMITS = ((0, "static", 180), (1, "static", 60), (1, "github-search", 60))
-FETCH_CONCURRENCY = 6
+FETCH_CONCURRENCY = 8
 FETCH_TIMEOUT_SECONDS = 20
 API_TIMEOUT_SECONDS = 20
-USER_AGENT = "MikeVPN-FeedIndexer/1.0 (bounded public-feed discovery; no traffic relay)"
+USER_AGENT = "MikeVPN-FeedIndexer/1.1 (bounded public-feed discovery; no traffic relay)"
 STATIC_SOURCE_HOSTS = {"raw.githubusercontent.com"}
 FEED_HOSTS = {"raw.githubusercontent.com", "cdn.jsdelivr.net"}
 GITHUB_API_HOST = "api.github.com"
@@ -60,6 +62,50 @@ EXCLUDED_PATH_WORDS = ("readme", "license", "requirements", "example")
 FILE_SCORE_WORDS = ("vless", "white", "black", "ru", "sub", "config", "mirror", "proxy", "all", "list", "key", "node")
 URI_RE = re.compile(r"(?i)vless://[^\s\"'<>`\\]+")
 TRAILING_PUNCTUATION = ".,;:!?)]}" + "'\""
+HOST_HEADER_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
+
+WHITELIST_SOURCE_MARKERS = (
+    "white-cidr",
+    "white-sni",
+    "white-lists",
+    "white%20vless",
+    "white_vless",
+    "whitelist",
+    "/ru-sni/",
+    "/ru-sni-local/",
+    "zieng2/wl/",
+    "/ru_configs.txt",
+)
+
+RU_SNI_SUFFIXES = (
+    ".ru",
+    ".su",
+    ".xn--p1ai",
+    ".рф",
+    "vk.com",
+    "vk.me",
+    "userapi.com",
+    "vkuservideo.net",
+    "vkuseraudio.net",
+    "ok.ru",
+    "okcdn.ru",
+    "mycdn.me",
+    "yandex.com",
+    "yandex.net",
+    "yastatic.net",
+    "yandexcloud.net",
+    "wildberries.by",
+    "wbbasket.ru",
+    "ozonusercontent.com",
+    "sberbank.com",
+    "avito.st",
+    "dzeninfra.ru",
+    "max.im",
+    "2gis.com",
+)
+
+CF_SNI_EXACT = {"cloudflare.com", "www.cloudflare.com", "speed.cloudflare.com", "one.one.one.one"}
+CF_SNI_SUFFIXES = (".pages.dev", ".workers.dev", ".trycloudflare.com", ".cloudflare.net")
 
 
 class FeedRedirectHandler(HTTPRedirectHandler):
@@ -92,8 +138,42 @@ def iso_time(value: datetime | None = None) -> str:
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def is_ru_sni(sni: str) -> bool:
+    host = sni.strip().rstrip(".").lower()
+    if not host:
+        return False
+    for suffix in RU_SNI_SUFFIXES:
+        if suffix.startswith("."):
+            if host.endswith(suffix):
+                return True
+        elif host == suffix or host.endswith(f".{suffix}"):
+            return True
+    return False
+
+
+def is_whitelist_source(source_url: str) -> bool:
+    lowered = source_url.lower()
+    return any(marker in lowered for marker in WHITELIST_SOURCE_MARKERS)
+
+
+def is_cf_sni(sni: str) -> bool:
+    host = sni.strip().rstrip(".").lower()
+    if not host:
+        return False
+    return host in CF_SNI_EXACT or any(host.endswith(suffix) for suffix in CF_SNI_SUFFIXES)
+
+
+def _variant_quality(security: str, sni: str, host_header: str, whitelist: bool) -> tuple[int, int, int, int]:
+    """Rank duplicate (host, port, uuid) variants so cleaner, complete configs win."""
+    sec_score = 2 if security == "reality" else (1 if security == "tls" else 0)
+    sni_score = 2 if is_ru_sni(sni) else (1 if sni else 0)
+    clean_host = 1 if (not host_header or (HOST_HEADER_RE.match(host_header) and "---" not in host_header)) else 0
+    wl_score = 1 if whitelist else 0
+    return (sec_score, sni_score, clean_host, wl_score)
+
+
 def configured_sources() -> list[dict[str, Any]]:
-    """Read the APK's fixed sources, preserving its two source tiers."""
+    """Read fixed HTTPS sources, preserving source tiers (0 and 1)."""
     if not SOURCES_FILE.exists():
         raise ValueError("sources.txt is missing")
     result: list[dict[str, Any]] = []
@@ -149,7 +229,6 @@ def _github_api_json(path: str, max_bytes: int) -> tuple[dict[str, Any] | None, 
     }
     token = os.environ.get("GITHUB_TOKEN", "").strip()
     if token:
-        # GitHub Actions supplies this short-lived token; never log or persist it.
         headers["Authorization"] = f"Bearer {token}"
     try:
         request = Request(url, headers=headers)
@@ -176,7 +255,7 @@ def _parse_github_time(value: str) -> datetime | None:
 
 
 def _candidate_file_score(path: str, size: int) -> int:
-    """APK-like tree filter: text/subscription files, exclude docs/examples, score names."""
+    """Tree filter: text/subscription files, exclude docs/examples, score names."""
     normalized = path.lower()
     if not path or normalized.startswith("."):
         return 0
@@ -191,8 +270,6 @@ def _candidate_file_score(path: str, size: int) -> int:
 
 
 def _raw_url_for_file(owner: str, repository: str, branch: str, path: str) -> str:
-    # Keep separators between branch/path segments, but encode spaces and other
-    # reserved characters so the URL cannot change its host or path structure.
     owner = quote(owner, safe="")
     repository = quote(repository, safe="")
     branch = quote(branch, safe="/")
@@ -201,11 +278,9 @@ def _raw_url_for_file(owner: str, repository: str, branch: str, path: str) -> st
 
 
 def discover_dynamic_sources(static_sources: list[dict[str, Any]], now: datetime | None = None) -> dict[str, Any]:
-    """Mirror old APK GitHub Search -> recent repos -> recursive tree -> top files."""
+    """Search GitHub for recently updated public VLESS repos and pick top subscription files."""
     now = now or utc_now()
     if not os.environ.get("GITHUB_TOKEN", "").strip():
-        # Local runs remain usable without asking for a personal access token.
-        # The Actions workflow passes its built-in GITHUB_TOKEN.
         return {"sources": [], "queries": 0, "repositories": 0, "errors": 0, "enabled": False}
 
     static_repo_keys = {
@@ -285,7 +360,6 @@ def discover_dynamic_sources(static_sources: list[dict[str, Any]], now: datetime
             score = _candidate_file_score(path, size)
             if score > 0:
                 candidates.append((score, index, path))
-        # Stable score order reproduces the old filename keyword ranking.
         candidates.sort(key=lambda row: (-row[0], row[1]))
         for _score, _index, path in candidates[:MAX_DYNAMIC_FEEDS_PER_REPOSITORY]:
             url = _raw_url_for_file(owner, repository, branch, path)
@@ -306,7 +380,6 @@ def _decode_text(blob: bytes) -> str:
     text = blob.decode("utf-8", errors="replace")
     if URI_RE.search(text):
         return text
-    # Subscription lists may be base64-wrapped. Decode as data only; never execute it.
     compact = re.sub(r"\s+", "", text)
     if len(compact) >= 16 and re.fullmatch(r"[A-Za-z0-9_+/=-]+", compact):
         padded = compact + "=" * ((4 - len(compact) % 4) % 4)
@@ -322,44 +395,55 @@ def _decode_text(blob: bytes) -> str:
 
 
 def extract_uris(text: str, source: str, tier: int = 1, source_kind: str = "static") -> list[dict[str, Any]]:
-    nodes: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    nodes_by_id: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
+    wl_source = is_whitelist_source(source)
     for match in URI_RE.finditer(text):
         uri = match.group(0).rstrip(TRAILING_PUNCTUATION)
         try:
-            parsed = urlsplit(uri)
+            core_uri, _, raw_frag = uri.partition("#")
+            parsed = urlsplit(core_uri)
             host = parsed.hostname
             port = parsed.port
             user_id = parsed.username
             if parsed.scheme.lower() != "vless" or not host or not port or not user_id:
                 continue
-            # Match the APK's dedupe key: normalized UUID + endpoint + port.
             identity = f"{host.casefold()}:{port}:{unquote(user_id).casefold()}"
             digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:20]
-            if digest in seen:
+            query = {k.lower(): v for k, v in parse_qs(parsed.query, keep_blank_values=True).items()}
+            network = (query.get("type", ["tcp"])[0].lower().strip() or "tcp")[:24]
+            security = (query.get("security", ["none"])[0].lower().strip() or "none")[:24]
+            flow = query.get("flow", [""])[0].strip()[:48]
+            sni = query.get("sni", [""])[0].strip()
+            host_header = query.get("host", [""])[0].strip()
+            ru_flag = is_ru_sni(sni)
+            cf_flag = is_cf_sni(sni)
+            quality = _variant_quality(security, sni, host_header, wl_source)
+            existing = nodes_by_id.get(digest)
+            if existing is not None and quality <= existing[0]:
                 continue
-            seen.add(digest)
-            query = parse_qs(parsed.query, keep_blank_values=True)
-            tag = unquote(parsed.fragment).strip()
-            nodes.append({
+            tag = unquote(raw_frag).strip()
+            node = {
                 "id": digest,
                 "name": tag[:120] if tag else f"{host}:{port}",
                 "server": host,
                 "port": port,
-                "network": query.get("type", ["tcp"])[0][:24],
-                "security": query.get("security", ["none"])[0][:24],
-                "flow": query.get("flow", [""])[0][:48],
+                "network": network,
+                "security": security,
+                "flow": flow,
+                "ru_sni": ru_flag,
+                "whitelist": wl_source or ru_flag,
+                "cf_sni": cf_flag,
                 "source": source,
                 "tier": int(tier),
                 "source_kind": source_kind,
-                # Public URI includes credential material (UUID and transport settings).
                 "uri": uri,
-            })
+            }
+            nodes_by_id[digest] = (quality, node)
         except (ValueError, UnicodeError):
             continue
-        if len(nodes) >= MAX_URIS_PER_SOURCE:
+        if len(nodes_by_id) >= MAX_URIS_PER_SOURCE:
             break
-    return nodes
+    return [entry[1] for entry in nodes_by_id.values()]
 
 
 def _source_alternates(url: str) -> list[str]:
@@ -394,22 +478,23 @@ def _read_source(source: dict[str, Any]) -> tuple[str, list[dict[str, Any]], str
             nodes = extract_uris(text, url, source["tier"], source["kind"])
             return url, nodes, None
         except Exception as exc:
-            # Do not include response bodies, full URLs or VLESS URIs in logs.
             last_error = type(exc).__name__
     return url, [], last_error or "feed_unavailable"
 
 
 def select_manifest_nodes(nodes: list[dict[str, Any]], limit: int = MAX_MANIFEST_NODES) -> list[dict[str, Any]]:
-    """Reserve space for both APK tiers and the dynamically discovered backup feeds."""
+    """Reserve space for both tiers and dynamically discovered backup feeds."""
     selected: list[dict[str, Any]] = []
     selected_ids: set[str] = set()
     for tier, source_kind, quota in MANIFEST_BUCKET_LIMITS:
+        count = 0
         for node in nodes:
             if node.get("tier") == tier and node.get("source_kind") == source_kind:
                 if node["id"] not in selected_ids:
                     selected.append(node)
                     selected_ids.add(node["id"])
-                    if sum(1 for item in selected if item.get("tier") == tier and item.get("source_kind") == source_kind) >= quota:
+                    count += 1
+                    if count >= quota:
                         break
     if len(selected) < limit:
         for node in nodes:
@@ -422,6 +507,39 @@ def select_manifest_nodes(nodes: list[dict[str, Any]], limit: int = MAX_MANIFEST
     return selected[:limit]
 
 
+def _round_robin_by_source(nodes: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
+    """Pick up to ``limit`` nodes spread evenly across sources, whitelist/RU-SNI sources first."""
+    if limit <= 0 or not nodes:
+        return []
+    buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for node in nodes:
+        buckets[node.get("source", "")].append(node)
+    # Order sources so whitelist & RU-SNI feeds go first, and inside each source put RU-SNI first.
+    for key in buckets:
+        buckets[key].sort(key=lambda n: (0 if n.get("ru_sni") else 1, 0 if n.get("security") == "reality" else 1, 1 if n.get("cf_sni") else 0))
+    ordered_keys = sorted(
+        buckets.keys(),
+        key=lambda src: (
+            0 if any(n.get("whitelist") or n.get("ru_sni") for n in buckets[src]) else 1,
+            min(int(n.get("tier", 1)) for n in buckets[src]),
+            src,
+        ),
+    )
+    picked: list[dict[str, Any]] = []
+    while len(picked) < limit and ordered_keys:
+        next_keys: list[str] = []
+        for src in ordered_keys:
+            if len(picked) >= limit:
+                break
+            items = buckets[src]
+            if items:
+                picked.append(items.pop(0))
+            if items:
+                next_keys.append(src)
+        ordered_keys = next_keys
+    return picked
+
+
 def finalize_nodes(
     nodes: list[dict[str, Any]],
     verified: dict[str, int],
@@ -429,26 +547,100 @@ def finalize_nodes(
     checked_at: str,
     limit: int = MAX_MANIFEST_NODES,
     verified_limit: int = MAX_VERIFIED_NODES,
+    cf_limit: int = MAX_VERIFIED_CF_NODES,
 ) -> list[dict[str, Any]]:
-    """Verified links first (fastest first), then reachable-but-unproven links as a backup tail.
+    """Build a diversified manifest of verified links first, followed by TCP-alive RU-diverse backups.
 
-    Unproven links are kept on purpose: some servers only work from inside Russian networks, which
-    GitHub's runners cannot prove. The phone will still test them locally.
+    Verified nodes are preserved across categories instead of cutting strictly by Azure US latency,
+    so slower multi-hop Russian whitelist relays are never evicted by low-latency US/Cloudflare
+    endpoints. When all verified nodes fit under ``verified_limit``, simple non-CF/non-whitelist
+    lists preserve latency order.
     """
     by_id = {node["id"]: node for node in nodes}
-    proven = sorted((i for i in verified if i in by_id), key=lambda i: (verified[i], by_id[i]["tier"]))
+    verified_ids = [i for i in verified if i in by_id]
+    by_latency = lambda i: (verified[i], int(by_id[i].get("tier", 1)))
+
+    # Partition verified candidates into balanced groups.
+    wl_ids = sorted((i for i in verified_ids if by_id[i].get("whitelist") or by_id[i].get("ru_sni")), key=by_latency)
+    t0_real_ids = sorted(
+        (i for i in verified_ids if not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))
+         and not by_id[i].get("cf_sni") and int(by_id[i].get("tier", 1)) == 0 and by_id[i].get("security") == "reality"),
+        key=by_latency,
+    )
+    t0_tls_ids = sorted(
+        (i for i in verified_ids if not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))
+         and not by_id[i].get("cf_sni") and int(by_id[i].get("tier", 1)) == 0 and by_id[i].get("security") != "reality"),
+        key=by_latency,
+    )
+    t1_other_ids = sorted(
+        (i for i in verified_ids if not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))
+         and not by_id[i].get("cf_sni") and int(by_id[i].get("tier", 1)) != 0),
+        key=by_latency,
+    )
+    cf_ids = sorted(
+        (i for i in verified_ids if by_id[i].get("cf_sni") and not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))),
+        key=by_latency,
+    )
+
+    chosen_verified: list[str] = []
+    chosen_set: set[str] = set()
+
+    def take_from(pool: list[str], quota: int) -> None:
+        taken_here = 0
+        for nid in pool:
+            if len(chosen_verified) >= verified_limit or taken_here >= quota:
+                break
+            if nid not in chosen_set:
+                chosen_verified.append(nid)
+                chosen_set.add(nid)
+                taken_here += 1
+
+    # When total verified fits inside verified_limit and none are flagged cf/whitelist, keep pure latency order.
+    has_category_flags = bool(wl_ids or cf_ids)
+    if len(verified_ids) <= verified_limit and not has_category_flags:
+        chosen_verified = sorted(verified_ids, key=by_latency)
+        chosen_set = set(chosen_verified)
+    else:
+        # Guaranteed quotas: keep ALL verified whitelist/RU-SNI relays up to 160 regardless of US ping!
+        take_from(wl_ids, 160)
+        take_from(t0_real_ids, 140)
+        take_from(t0_tls_ids, 70)
+        take_from(t1_other_ids, 60)
+        # Fill remaining non-CF slots from any overflow before adding Cloudflare-SNI nodes.
+        overflow_non_cf = sorted(
+            (i for i in verified_ids if i not in chosen_set and not by_id[i].get("cf_sni")),
+            key=by_latency,
+        )
+        take_from(overflow_non_cf, max(0, verified_limit - len(chosen_verified) - min(cf_limit, len(cf_ids))))
+        take_from(cf_ids, cf_limit)
+        # If still room left, top up from remaining overflow.
+        take_from(overflow_non_cf, verified_limit - len(chosen_verified))
+
     result: list[dict[str, Any]] = []
-    for node_id in proven[:verified_limit]:
+    for node_id in chosen_verified[:verified_limit]:
         item = dict(by_id[node_id])
         item.update({"verified": True, "latency_ms": verified[node_id], "checked_at": checked_at})
         result.append(item)
+
     taken = {node["id"] for node in result}
+    tail_budget = max(0, limit - len(result))
     tail_pool = [n for n in nodes if n["id"] in alive and n["id"] not in taken]
-    for item in select_manifest_nodes(tail_pool, max(0, limit - len(result))):
+    # Diversify unverified backups across all sources so RU-only whitelist relays from every repo appear.
+    tail_nodes = _round_robin_by_source(tail_pool, tail_budget)
+    for item in tail_nodes:
         tail = dict(item)
         tail["verified"] = False
         result.append(tail)
     return result
+
+
+def _merge_quality(node: dict[str, Any]) -> tuple[int, int, int, int]:
+    return (
+        1 if node.get("ru_sni") else 0,
+        1 if node.get("whitelist") else 0,
+        2 if node.get("security") == "reality" else (1 if node.get("security") == "tls" else 0),
+        -int(node.get("tier", 1)),
+    )
 
 
 async def build_manifest() -> dict[str, Any]:
@@ -456,8 +648,6 @@ async def build_manifest() -> dict[str, Any]:
     static_sources = configured_sources()
     discovery = discover_dynamic_sources(static_sources, now)
     all_sources = static_sources + discovery["sources"]
-    # Preserve tier ordering, with the APK's tier 0 first; dynamic discoveries
-    # enter as tier 1 just like the old application's secondary source group.
     all_sources.sort(key=lambda source: (source["tier"], source["kind"] != "static"))
 
     fetch_sem = asyncio.Semaphore(FETCH_CONCURRENCY)
@@ -473,14 +663,16 @@ async def build_manifest() -> dict[str, Any]:
         if error:
             source_errors += 1
         for node in nodes:
-            # The APK dedupes by UUID + host + port; keep the first occurrence
-            # so source-tier ordering remains meaningful.
-            if node["id"] not in merged:
-                merged[node["id"]] = node
-            if len(merged) >= MAX_CANDIDATES:
-                break
-        if len(merged) >= MAX_CANDIDATES:
-            break
+            existing = merged.get(node["id"])
+            if existing is None:
+                if len(merged) < MAX_CANDIDATES:
+                    merged[node["id"]] = node
+            elif _merge_quality(node) > _merge_quality(existing):
+                # Preserve the better-tagged / whitelist / cleaner variant while keeping best tier.
+                upgraded = dict(node)
+                upgraded["tier"] = min(int(existing["tier"]), int(node["tier"]))
+                upgraded["whitelist"] = bool(existing.get("whitelist") or node.get("whitelist"))
+                merged[node["id"]] = upgraded
 
     verify_stats: dict[str, int] = {}
     xray = verify.find_xray()
@@ -493,10 +685,21 @@ async def build_manifest() -> dict[str, Any]:
         candidates = select_manifest_nodes(list(merged.values()))
         for node in candidates:
             node["verified"] = False
+
     published_tiers = {
         "tier0_static": sum(1 for node in candidates if node.get("tier") == 0 and node.get("source_kind") == "static"),
         "tier1_static": sum(1 for node in candidates if node.get("tier") == 1 and node.get("source_kind") == "static"),
         "tier1_dynamic": sum(1 for node in candidates if node.get("tier") == 1 and node.get("source_kind") == "github-search"),
+    }
+    published_categories = {
+        "verified_whitelist_or_ru_sni": sum(1 for n in candidates if n.get("verified") and (n.get("whitelist") or n.get("ru_sni"))),
+        "verified_ru_sni": sum(1 for n in candidates if n.get("verified") and n.get("ru_sni")),
+        "verified_reality_non_cf": sum(1 for n in candidates if n.get("verified") and n.get("security") == "reality" and not n.get("cf_sni")),
+        "verified_tls_non_cf": sum(1 for n in candidates if n.get("verified") and n.get("security") == "tls" and not n.get("cf_sni")),
+        "verified_cf_sni": sum(1 for n in candidates if n.get("verified") and n.get("cf_sni")),
+        "unverified_whitelist_or_ru_sni": sum(1 for n in candidates if not n.get("verified") and (n.get("whitelist") or n.get("ru_sni"))),
+        "unverified_total": sum(1 for n in candidates if not n.get("verified")),
+        "distinct_sources": len({n.get("source", "") for n in candidates}),
     }
     return {
         "schema_version": 3,
@@ -510,9 +713,10 @@ async def build_manifest() -> dict[str, Any]:
         "source_errors": source_errors,
         "candidate_count_capped": len(merged),
         "published_by_group": published_tiers,
+        "published_by_category": published_categories,
         "verification": verify_stats,
         "verified_count": sum(1 for node in candidates if node.get("verified")),
-        "note": "Nodes with verified=true carried real HTTPS traffic through Xray-core from GitHub's network at checked_at; the rest only answered TCP. The Android client still re-verifies everything on the user's network.",
+        "note": "Nodes with verified=true carried real HTTPS traffic (2+ independent endpoints) through Xray-core from GitHub's network at checked_at, with quotas protecting RU-SNI/whitelist relays from US-latency cutoff. Unverified TCP-alive backups are diversified across sources for RU-only relays. The Android client always re-verifies locally.",
         "nodes": candidates,
     }
 
@@ -523,14 +727,13 @@ def main() -> int:
     temp_file = OUTPUT_FILE.with_suffix(".json.tmp")
     temp_file.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     temp_file.replace(OUTPUT_FILE)
-    # Keep logs to counts only; never print source URLs, response bodies or UUIDs.
     keys = (
         "generated_at", "static_source_count", "dynamic_source_count",
         "dynamic_search_enabled", "dynamic_queries", "dynamic_repositories_scanned",
         "discovery_errors", "source_errors", "candidate_count_capped",
-        "published_by_group", "verified_count", "verification",
+        "published_by_group", "published_by_category", "verified_count", "verification",
     )
-    print(json.dumps({key: manifest[key] for key in keys}))
+    print(json.dumps({key: manifest[key] for key in keys}, ensure_ascii=False))
     return 0
 
 
