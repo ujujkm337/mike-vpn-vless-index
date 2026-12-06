@@ -1,9 +1,7 @@
-# Public VLESS subscription sources indexed by GitHub Actions (verified through Xray-core).
-# Treat the resulting public manifest as public, including the VLESS UUIDs inside each URI.
-# Internal source tiers: 0 = Russia-focused / whitelist-oriented feeds, 1 = broad community feeds.
-# Dead (404), empty announcement stubs, and plain security=none-only lists are removed.
+# Reviewed public VLESS subscription URLs (all plain HTTPS on raw.githubusercontent.com).
+# Tier 0: curated Russia-focused, RU-SNI, whitelist (CIDR/SNI) and verified Reality feeds.
 
-# Tier 0 — Russia whitelist / RU-SNI / RU-oriented feeds
+# tier 0
 https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-CIDR-RU-checked.txt
 https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/WHITE-SNI-RU-all.txt
 https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/main/Vless-Reality-White-Lists-Rus-Mobile.txt
@@ -12,6 +10,10 @@ https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/gi
 https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/githubmirror/ru-sni/vless.txt
 https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt
 https://raw.githubusercontent.com/zieng2/wl/main/vless_lite.txt
+https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/26.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/1.txt
+https://raw.githubusercontent.com/Andrejewild/bypass-whitelist-vpn/main/sub.txt
 https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/ru_configs.txt
 https://raw.githubusercontent.com/aviamastersgh/vpn-free-russia/main/verified_configs.txt
 https://raw.githubusercontent.com/slxkware/Vless-list/main/White%20Vless.txt
@@ -22,7 +24,32 @@ https://raw.githubusercontent.com/kort0881/vpn-vless-configs-russia/main/data/gi
 https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta6.txt
 https://raw.githubusercontent.com/Maskkost93/kizyak-vpn-4.0/main/kizyakbeta8.txt
 
-# Tier 1 — Broad public community feeds
+# Tier 1: broader community VLESS pools and curated mirrors (deduplicated against Tier 0).
+# tier 1
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/4.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/11.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/12.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/13.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/16.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/18.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/22.txt
+https://raw.githubusercontent.com/aneek0/goida-vpn-configs/main/githubmirror/24.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/1.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/4.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/5.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/6.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/8.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/9.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/11.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/13.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/14.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/16.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/18.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/21.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/22.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/24.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/25.txt
+https://raw.githubusercontent.com/nikita29a/FreeProxyList/main/mirror/26.txt
 https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/vless.txt
 https://raw.githubusercontent.com/V2RayRoot/V2RayConfig/main/Config/vless.txt
 https://raw.githubusercontent.com/Danialsamadi/v2go/main/Splitted-By-Protocol/vless.txt

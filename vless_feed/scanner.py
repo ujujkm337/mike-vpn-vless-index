@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -44,10 +45,11 @@ MAX_TREE_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_GITHUB_JSON_BYTES = 2 * 1024 * 1024
 MAX_SOURCE_BYTES = 3 * 1024 * 1024
 MAX_URIS_PER_SOURCE = 1_000
-MAX_CANDIDATES = 6_500
-MAX_MANIFEST_NODES = 650
-MAX_VERIFIED_NODES = 450
-MAX_VERIFIED_CF_NODES = 45
+MAX_CANDIDATES = 8_500
+MAX_MANIFEST_NODES = 900
+MAX_VERIFIED_NODES = 600
+MAX_VERIFIED_CF_NODES = 40
+CURATED_RU_UNVERIFIED_RESERVE = 150
 VERIFY_DEADLINE_SECONDS = float(os.environ.get("VERIFY_DEADLINE_SECONDS", "1100"))
 MANIFEST_BUCKET_LIMITS = ((0, "static", 180), (1, "static", 60), (1, "github-search", 60))
 FETCH_CONCURRENCY = 8
@@ -75,6 +77,42 @@ WHITELIST_SOURCE_MARKERS = (
     "/ru-sni-local/",
     "zieng2/wl/",
     "/ru_configs.txt",
+    "goida-vpn-configs/main/githubmirror/26.txt",
+    "bypass-whitelist-vpn/",
+)
+
+# High-signal Russia-checked files preserved beyond the tiny round-robin slice even when a relay
+# geo-blocks Azure US runners (so local on-phone probing inside Russia sees the full list).
+CURATED_RU_PRESERVE_MARKERS = (
+    "white-cidr-ru-checked.txt",
+    "white-sni-ru-all.txt",
+    "vless-reality-white-lists-rus-mobile.txt",
+    "black_vless_rus_mobile.txt",
+    "zieng2/wl/main/vless_universal.txt",
+    "zieng2/wl/main/vless_lite.txt",
+    "tiagorrg/vless-checker/main/docs/keys.json",
+    "bypass-whitelist-vpn/main/sub.txt",
+)
+
+CF_IPV4_NETS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "173.245.48.0/20",
+        "103.21.244.0/22",
+        "103.22.200.0/22",
+        "103.31.4.0/22",
+        "141.101.64.0/18",
+        "108.162.192.0/18",
+        "190.93.240.0/20",
+        "188.114.96.0/20",
+        "197.234.240.0/22",
+        "198.41.128.0/17",
+        "162.158.0.0/15",
+        "104.16.0.0/13",
+        "104.24.0.0/14",
+        "172.64.0.0/13",
+        "131.0.72.0/22",
+    )
 )
 
 RU_SNI_SUFFIXES = (
@@ -161,6 +199,22 @@ def is_cf_sni(sni: str) -> bool:
     if not host:
         return False
     return host in CF_SNI_EXACT or any(host.endswith(suffix) for suffix in CF_SNI_SUFFIXES)
+
+
+def is_cf_ip(host: str) -> bool:
+    cleaned = host.strip().strip("[]").split("%", 1)[0]
+    if not cleaned or ":" in cleaned:
+        return False
+    try:
+        addr = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return False
+    return any(addr in net for net in CF_IPV4_NETS)
+
+
+def is_curated_ru_source(source_url: str) -> bool:
+    lowered = source_url.lower()
+    return any(marker in lowered for marker in CURATED_RU_PRESERVE_MARKERS)
 
 
 def _variant_quality(security: str, sni: str, host_header: str, whitelist: bool) -> tuple[int, int, int, int]:
@@ -376,8 +430,31 @@ def discover_dynamic_sources(static_sources: list[dict[str, Any]], now: datetime
     }
 
 
+def _iter_json_strings(obj: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(obj, str):
+        if "vless://" in obj.lower():
+            found.append(obj)
+    elif isinstance(obj, dict):
+        for val in obj.values():
+            found.extend(_iter_json_strings(val))
+    elif isinstance(obj, list):
+        for item in obj:
+            found.extend(_iter_json_strings(item))
+    return found
+
+
 def _decode_text(blob: bytes) -> str:
     text = blob.decode("utf-8", errors="replace")
+    stripped = text.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(stripped)
+            strings = _iter_json_strings(parsed)
+            if strings:
+                return "\n".join(strings)
+        except Exception:
+            pass
     if URI_RE.search(text):
         return text
     compact = re.sub(r"\s+", "", text)
@@ -416,7 +493,7 @@ def extract_uris(text: str, source: str, tier: int = 1, source_kind: str = "stat
             sni = query.get("sni", [""])[0].strip()
             host_header = query.get("host", [""])[0].strip()
             ru_flag = is_ru_sni(sni)
-            cf_flag = is_cf_sni(sni)
+            cf_flag = is_cf_sni(sni) or is_cf_ip(host)
             quality = _variant_quality(security, sni, host_header, wl_source)
             existing = nodes_by_id.get(digest)
             if existing is not None and quality <= existing[0]:
@@ -560,25 +637,33 @@ def finalize_nodes(
     verified_ids = [i for i in verified if i in by_id]
     by_latency = lambda i: (verified[i], int(by_id[i].get("tier", 1)))
 
-    # Partition verified candidates into balanced groups.
-    wl_ids = sorted((i for i in verified_ids if by_id[i].get("whitelist") or by_id[i].get("ru_sni")), key=by_latency)
+    # Partition verified candidates into balanced groups; keep CF-flagged nodes out of WL quota.
+    def is_cf_node(nid: str) -> bool:
+        n = by_id[nid]
+        return bool(n.get("cf_sni") or is_cf_ip(str(n.get("server", ""))))
+
+    def is_clean_wl(nid: str) -> bool:
+        n = by_id[nid]
+        return bool(n.get("ru_sni") or (n.get("whitelist") and not is_cf_node(nid)))
+
+    wl_ids = sorted((i for i in verified_ids if is_clean_wl(i)), key=by_latency)
     t0_real_ids = sorted(
-        (i for i in verified_ids if not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))
-         and not by_id[i].get("cf_sni") and int(by_id[i].get("tier", 1)) == 0 and by_id[i].get("security") == "reality"),
+        (i for i in verified_ids if not is_clean_wl(i)
+         and not is_cf_node(i) and int(by_id[i].get("tier", 1)) == 0 and by_id[i].get("security") == "reality"),
         key=by_latency,
     )
     t0_tls_ids = sorted(
-        (i for i in verified_ids if not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))
-         and not by_id[i].get("cf_sni") and int(by_id[i].get("tier", 1)) == 0 and by_id[i].get("security") != "reality"),
+        (i for i in verified_ids if not is_clean_wl(i)
+         and not is_cf_node(i) and int(by_id[i].get("tier", 1)) == 0 and by_id[i].get("security") != "reality"),
         key=by_latency,
     )
     t1_other_ids = sorted(
-        (i for i in verified_ids if not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))
-         and not by_id[i].get("cf_sni") and int(by_id[i].get("tier", 1)) != 0),
+        (i for i in verified_ids if not is_clean_wl(i)
+         and not is_cf_node(i) and int(by_id[i].get("tier", 1)) != 0),
         key=by_latency,
     )
     cf_ids = sorted(
-        (i for i in verified_ids if by_id[i].get("cf_sni") and not (by_id[i].get("whitelist") or by_id[i].get("ru_sni"))),
+        (i for i in verified_ids if is_cf_node(i) and not is_clean_wl(i)),
         key=by_latency,
     )
 
@@ -601,14 +686,14 @@ def finalize_nodes(
         chosen_verified = sorted(verified_ids, key=by_latency)
         chosen_set = set(chosen_verified)
     else:
-        # Guaranteed quotas: keep ALL verified whitelist/RU-SNI relays up to 160 regardless of US ping!
-        take_from(wl_ids, 160)
-        take_from(t0_real_ids, 140)
-        take_from(t0_tls_ids, 70)
-        take_from(t1_other_ids, 60)
-        # Fill remaining non-CF slots from any overflow before adding Cloudflare-SNI nodes.
+        # Guaranteed quotas: keep verified clean whitelist/RU-SNI relays regardless of US ping!
+        take_from(wl_ids, 220)
+        take_from(t0_real_ids, 200)
+        take_from(t0_tls_ids, 80)
+        take_from(t1_other_ids, 100)
+        # Fill remaining non-CF slots from any overflow before adding Cloudflare nodes.
         overflow_non_cf = sorted(
-            (i for i in verified_ids if i not in chosen_set and not by_id[i].get("cf_sni")),
+            (i for i in verified_ids if i not in chosen_set and not is_cf_node(i)),
             key=by_latency,
         )
         take_from(overflow_non_cf, max(0, verified_limit - len(chosen_verified) - min(cf_limit, len(cf_ids))))
@@ -625,8 +710,17 @@ def finalize_nodes(
     taken = {node["id"] for node in result}
     tail_budget = max(0, limit - len(result))
     tail_pool = [n for n in nodes if n["id"] in alive and n["id"] not in taken]
-    # Diversify unverified backups across all sources so RU-only whitelist relays from every repo appear.
-    tail_nodes = _round_robin_by_source(tail_pool, tail_budget)
+    # Preserve curated Russia-checked files first (no tiny 5-item cap for RU-only relays that
+    # geo-block Azure US runners), then diversify the remaining budget across all other sources.
+    curated_pool = [
+        n for n in tail_pool
+        if is_curated_ru_source(str(n.get("source", ""))) and not (n.get("cf_sni") or is_cf_ip(str(n.get("server", ""))))
+    ]
+    curated_quota = min(tail_budget, CURATED_RU_UNVERIFIED_RESERVE)
+    curated_picked = _round_robin_by_source(curated_pool, curated_quota)
+    curated_ids = {n["id"] for n in curated_picked}
+    rest_pool = [n for n in tail_pool if n["id"] not in curated_ids]
+    tail_nodes = curated_picked + _round_robin_by_source(rest_pool, tail_budget - len(curated_picked))
     for item in tail_nodes:
         tail = dict(item)
         tail["verified"] = False

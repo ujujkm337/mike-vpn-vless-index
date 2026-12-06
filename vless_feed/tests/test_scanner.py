@@ -194,6 +194,15 @@ class ScannerTests(unittest.TestCase):
         self.assertNotIn("host", xhttp_settings)
         self.assertEqual(xhttp_settings["extra"]["scMaxEachPostBytes"], 1000000)
 
+    def test_decodes_json_keys_feed_and_flags_cloudflare_ip(self):
+        payload = b'{"russia":{"best":"vless://11111111-1111-1111-1111-111111111111@104.17.145.43:443?security=tls\\u0026type=ws\\u0026sni=site.example#ru"}}'
+        decoded = scanner._decode_text(payload)
+        nodes = scanner.extract_uris(decoded, "https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json", tier=0)
+        self.assertEqual(len(nodes), 1)
+        self.assertTrue(nodes[0]["cf_sni"])
+        self.assertTrue(scanner.is_cf_ip("172.67.168.169"))
+        self.assertFalse(scanner.is_cf_ip("51.250.1.1"))
+
     def test_verify_rejects_plain_and_unsupported_links(self):
         plain = "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:80?security=none&type=tcp"
         weird = "vless://9548ef84-b54d-41dc-b17c-9da21d52ba82@1.2.3.4:443?security=tls&type=kcp"
