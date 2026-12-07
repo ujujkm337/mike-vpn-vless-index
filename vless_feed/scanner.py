@@ -43,13 +43,13 @@ MIN_CANDIDATE_FILE_BYTES = 500
 MAX_CANDIDATE_FILE_BYTES = 6_291_456
 MAX_TREE_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_GITHUB_JSON_BYTES = 2 * 1024 * 1024
-MAX_SOURCE_BYTES = 3 * 1024 * 1024
+MAX_SOURCE_BYTES = 6 * 1024 * 1024
 MAX_URIS_PER_SOURCE = 1_000
-MAX_CANDIDATES = 8_500
-MAX_MANIFEST_NODES = 900
-MAX_VERIFIED_NODES = 600
+MAX_CANDIDATES = 9_500
+MAX_MANIFEST_NODES = 1_100
+MAX_VERIFIED_NODES = 700
 MAX_VERIFIED_CF_NODES = 40
-CURATED_RU_UNVERIFIED_RESERVE = 150
+CURATED_RU_UNVERIFIED_RESERVE = 260
 VERIFY_DEADLINE_SECONDS = float(os.environ.get("VERIFY_DEADLINE_SECONDS", "1100"))
 MANIFEST_BUCKET_LIMITS = ((0, "static", 180), (1, "static", 60), (1, "github-search", 60))
 FETCH_CONCURRENCY = 8
@@ -85,6 +85,7 @@ WHITELIST_SOURCE_MARKERS = (
 # geo-blocks Azure US runners (so local on-phone probing inside Russia sees the full list).
 CURATED_RU_PRESERVE_MARKERS = (
     "white-cidr-ru-checked.txt",
+    "white-cidr-ru-all.txt",
     "white-sni-ru-all.txt",
     "vless-reality-white-lists-rus-mobile.txt",
     "black_vless_rus_mobile.txt",
@@ -92,6 +93,7 @@ CURATED_RU_PRESERVE_MARKERS = (
     "zieng2/wl/main/vless_lite.txt",
     "tiagorrg/vless-checker/main/docs/keys.json",
     "bypass-whitelist-vpn/main/sub.txt",
+    "goida-vpn-configs/main/githubmirror/26.txt",
 )
 
 CF_IPV4_NETS = tuple(
@@ -122,24 +124,33 @@ RU_SNI_SUFFIXES = (
     ".рф",
     "vk.com",
     "vk.me",
+    "vk.cc",
+    "vk-portal.net",
     "userapi.com",
     "vkuservideo.net",
     "vkuseraudio.net",
     "ok.ru",
     "okcdn.ru",
     "mycdn.me",
+    "my.com",
+    "mradx.net",
     "yandex.com",
     "yandex.net",
+    "yandex.by",
+    "yandex.kz",
     "yastatic.net",
     "yandexcloud.net",
     "wildberries.by",
     "wbbasket.ru",
+    "wbstatic.net",
     "ozonusercontent.com",
+    "ozon.travel",
     "sberbank.com",
     "avito.st",
     "dzeninfra.ru",
     "max.im",
     "2gis.com",
+    "ngenix.net",
 )
 
 CF_SNI_EXACT = {"cloudflare.com", "www.cloudflare.com", "speed.cloudflare.com", "one.one.one.one"}
@@ -430,17 +441,22 @@ def discover_dynamic_sources(static_sources: list[dict[str, Any]], now: datetime
     }
 
 
-def _iter_json_strings(obj: Any) -> list[str]:
+JSON_WHITELIST_TAG = "#MIKEVPN_WL "
+
+
+def _iter_json_strings(obj: Any, in_whitelist_bucket: bool = False) -> list[str]:
     found: list[str] = []
     if isinstance(obj, str):
         if "vless://" in obj.lower():
-            found.append(obj)
+            found.append(f"{JSON_WHITELIST_TAG}{obj}" if in_whitelist_bucket else obj)
     elif isinstance(obj, dict):
-        for val in obj.values():
-            found.extend(_iter_json_strings(val))
+        for key, val in obj.items():
+            k = str(key).strip().lower()
+            wl = in_whitelist_bucket or k == "russia" or k.startswith("w_") or "whitelist" in k
+            found.extend(_iter_json_strings(val, wl))
     elif isinstance(obj, list):
         for item in obj:
-            found.extend(_iter_json_strings(item))
+            found.extend(_iter_json_strings(item, in_whitelist_bucket))
     return found
 
 
@@ -475,6 +491,8 @@ def extract_uris(text: str, source: str, tier: int = 1, source_kind: str = "stat
     nodes_by_id: dict[str, tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
     wl_source = is_whitelist_source(source)
     for match in URI_RE.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        line_wl = text.startswith(JSON_WHITELIST_TAG, line_start)
         uri = match.group(0).rstrip(TRAILING_PUNCTUATION)
         try:
             core_uri, _, raw_frag = uri.partition("#")
@@ -494,7 +512,8 @@ def extract_uris(text: str, source: str, tier: int = 1, source_kind: str = "stat
             host_header = query.get("host", [""])[0].strip()
             ru_flag = is_ru_sni(sni)
             cf_flag = is_cf_sni(sni) or is_cf_ip(host)
-            quality = _variant_quality(security, sni, host_header, wl_source)
+            wl_flag = (wl_source or line_wl or ru_flag) and not cf_flag
+            quality = _variant_quality(security, sni, host_header, wl_flag)
             existing = nodes_by_id.get(digest)
             if existing is not None and quality <= existing[0]:
                 continue
@@ -508,7 +527,7 @@ def extract_uris(text: str, source: str, tier: int = 1, source_kind: str = "stat
                 "security": security,
                 "flow": flow,
                 "ru_sni": ru_flag,
-                "whitelist": wl_source or ru_flag,
+                "whitelist": wl_flag,
                 "cf_sni": cf_flag,
                 "source": source,
                 "tier": int(tier),
@@ -687,10 +706,10 @@ def finalize_nodes(
         chosen_set = set(chosen_verified)
     else:
         # Guaranteed quotas: keep verified clean whitelist/RU-SNI relays regardless of US ping!
-        take_from(wl_ids, 220)
-        take_from(t0_real_ids, 200)
-        take_from(t0_tls_ids, 80)
-        take_from(t1_other_ids, 100)
+        take_from(wl_ids, 280)
+        take_from(t0_real_ids, 240)
+        take_from(t0_tls_ids, 90)
+        take_from(t1_other_ids, 90)
         # Fill remaining non-CF slots from any overflow before adding Cloudflare nodes.
         overflow_non_cf = sorted(
             (i for i in verified_ids if i not in chosen_set and not is_cf_node(i)),

@@ -195,11 +195,18 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(xhttp_settings["extra"]["scMaxEachPostBytes"], 1000000)
 
     def test_decodes_json_keys_feed_and_flags_cloudflare_ip(self):
-        payload = b'{"russia":{"best":"vless://11111111-1111-1111-1111-111111111111@104.17.145.43:443?security=tls\\u0026type=ws\\u0026sni=site.example#ru"}}'
+        payload = (
+            b'{"russia":{"best":"vless://11111111-1111-1111-1111-111111111111@104.17.145.43:443?security=tls\\u0026type=ws\\u0026sni=site.example#ru"},'
+            b'"w_baltics":["vless://22222222-2222-2222-2222-222222222222@51.250.1.1:443?security=reality\\u0026type=tcp\\u0026sni=yandex.ru\\u0026pbk=K#wl"],'
+            b'"germany":["vless://33333333-3333-3333-3333-333333333333@198.51.100.5:443?security=reality\\u0026type=tcp\\u0026sni=apple.com\\u0026pbk=K#de"]}'
+        )
         decoded = scanner._decode_text(payload)
-        nodes = scanner.extract_uris(decoded, "https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json", tier=0)
-        self.assertEqual(len(nodes), 1)
-        self.assertTrue(nodes[0]["cf_sni"])
+        nodes = {n["server"]: n for n in scanner.extract_uris(decoded, "https://raw.githubusercontent.com/tiagorrg/vless-checker/main/docs/keys.json", tier=0)}
+        self.assertEqual(len(nodes), 3)
+        self.assertTrue(nodes["104.17.145.43"]["cf_sni"])
+        self.assertFalse(nodes["104.17.145.43"]["whitelist"])
+        self.assertTrue(nodes["51.250.1.1"]["whitelist"])
+        self.assertFalse(nodes["198.51.100.5"]["whitelist"])
         self.assertTrue(scanner.is_cf_ip("172.67.168.169"))
         self.assertFalse(scanner.is_cf_ip("51.250.1.1"))
 
